@@ -13,7 +13,9 @@ export const transporter = nodemailer.createTransport({
   },
 });
 
-// verify transporter at startup so failures are visible early
-transporter.verify()
-  .then(() => console.log("Nodemailer transporter verified"))
-  .catch((err) => console.warn("Nodemailer verification failed:", err));
+// Verify SMTP only when explicitly requested. This avoids blocking startup on external mail availability.
+if (process.env.SMTP_VERIFY === "true") {
+  transporter.verify()
+    .then(() => console.log("Nodemailer transporter verified"))
+    .catch((err) => console.warn("Nodemailer verification failed:", err));
+}
