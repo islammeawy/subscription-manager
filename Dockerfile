@@ -1,14 +1,3 @@
-# Stage 1: Install dependencies
-FROM node:22-alpine AS dependencies
-
-WORKDIR /app
-
-COPY package*.json ./
-
-RUN npm ci
-
-
-# Stage 2: Production image
 FROM node:22-alpine AS production
 
 WORKDIR /app
@@ -32,6 +21,6 @@ COPY utils/ ./utils/
 
 USER node
 
-EXPOSE 5500
+EXPOSE 10000
 
 CMD ["node", "--use-system-ca", "server.js"]

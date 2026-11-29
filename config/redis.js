@@ -1,24 +1,45 @@
+import { Redis } from "@upstash/redis";
 import { createClient } from "redis";
+import {
+  NODE_ENV,
+  REDIS_URL,
+  UPSTASH_REDIS_REST_URL,
+  UPSTASH_REDIS_REST_TOKEN,
+} from "./env.js";
 
-const redisClient = createClient({
-  url: process.env.REDIS_URL || "redis://localhost:6379",
-});
+let localRedisClient;
+let upstashRedisClient;
 
-redisClient.on("error", (err) => {
-  console.error("Redis Client Error", err.message || err);
-});
+if (UPSTASH_REDIS_REST_URL && UPSTASH_REDIS_REST_TOKEN) {
+  upstashRedisClient = new Redis({
+    url: UPSTASH_REDIS_REST_URL,
+    token: UPSTASH_REDIS_REST_TOKEN,
+  });
+} else if (NODE_ENV !== "production") {
+  localRedisClient = createClient({
+    url: REDIS_URL || "redis://localhost:6379",
+  });
 
-void redisClient.connect().catch((err) => {
-  console.warn("Redis not available; continuing without cache:", err.message || err);
-});
+  localRedisClient.on("error", (err) => {
+    console.error("Redis Client Error", err.message || err);
+  });
+
+  void localRedisClient.connect().catch((err) => {
+    console.warn("Redis not available; continuing without cache:", err.message || err);
+  });
+}
 
 export const cache = {
   async get(key) {
     try {
-      if (!redisClient.isOpen) return null;
+      const value = upstashRedisClient
+        ? await upstashRedisClient.get(key)
+        : localRedisClient?.isOpen
+          ? await localRedisClient.get(key)
+          : null;
 
-      const value = await redisClient.get(key);
-      return value ? JSON.parse(value) : null;
+      if (value === null || value === undefined) return null;
+      return typeof value === "string" ? JSON.parse(value) : value;
     } catch (error) {
       console.warn("Redis GET failed:", error.message || error);
       return null;
@@ -27,11 +48,17 @@ export const cache = {
 
   async set(key, value, ttlSeconds = 300) {
     try {
-      if (!redisClient.isOpen) return false;
-      await redisClient.set(key, JSON.stringify(value), {
-        EX: ttlSeconds,
-      });
-      return true;
+      if (upstashRedisClient) {
+        await upstashRedisClient.set(key, JSON.stringify(value), { ex: ttlSeconds });
+        return true;
+      }
+
+      if (localRedisClient?.isOpen) {
+        await localRedisClient.set(key, JSON.stringify(value), { EX: ttlSeconds });
+        return true;
+      }
+
+      return false;
     } catch (error) {
       console.warn("Redis SET failed:", error.message || error);
       return false;
@@ -40,9 +67,19 @@ export const cache = {
 
   async del(...keys) {
     try {
-      if (!redisClient.isOpen || !keys.length) return false;
-      await redisClient.del(keys);
-      return true;
+      if (!keys.length) return false;
+
+      if (upstashRedisClient) {
+        await upstashRedisClient.del(...keys);
+        return true;
+      }
+
+      if (localRedisClient?.isOpen) {
+        await localRedisClient.del(keys);
+        return true;
+      }
+
+      return false;
     } catch (error) {
       console.warn("Redis DEL failed:", error.message || error);
       return false;
@@ -50,4 +87,4 @@ export const cache = {
   },
 };
 
-export default redisClient;
+export default upstashRedisClient || localRedisClient;

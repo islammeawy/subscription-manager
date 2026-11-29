@@ -1,7 +1,13 @@
-import {emailTemplates} from "./email-template.js";
+import { emailTemplates } from "./email-template.js";
 import dayjs from "dayjs";
-import {transporter, accountEmail} from "../config/nodemailer.js";
-import { SERVER_URL } from "../config/env.js";
+import { Resend } from "resend";
+import {
+  RESEND_API_KEY,
+  RESEND_FROM,
+  SERVER_URL,
+} from "../config/env.js";
+
+const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
 
 export const sendEmailReminder = async (to, type, subscription) => {
   if (!to || !type || !subscription) {
@@ -28,7 +34,7 @@ export const sendEmailReminder = async (to, type, subscription) => {
   const body = template.generateBody(mailInfo);
 
   const mailOptions = {
-    from: `SubDub <${accountEmail}>`,
+    from: `SubDub <${RESEND_FROM}>`,
     to,
     subject,
     html: body,
@@ -36,7 +42,13 @@ export const sendEmailReminder = async (to, type, subscription) => {
   };
 
   try {
-    await transporter.sendMail(mailOptions);
+    if (!resend) {
+      throw new Error("RESEND_API_KEY is not configured.");
+    }
+
+    const { error } = await resend.emails.send(mailOptions);
+    if (error) throw new Error(error.message || "Resend rejected the email.");
+
     console.log(`Email sent to ${to} for subscription "${subscription.name}"`);
   } catch (error) {
     console.error(`Failed to send email to ${to}:`, error);
