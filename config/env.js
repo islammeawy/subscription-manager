@@ -9,7 +9,9 @@ config({ path: envFile });
 export const PORT = process.env.PORT || 10000;
 export const NODE_ENV = process.env.NODE_ENV || envName;
 export const DATABASE_URL = process.env.DATABASE_URL;
-export const JWT_SECRET = process.env.JWT_SECRET;
+export const JWT_SECRET =
+  process.env.JWT_SECRET ||
+  (NODE_ENV === "production" ? undefined : "change_this_secret");
 export const REDIS_URL = process.env.REDIS_URL;
 export const UPSTASH_REDIS_REST_URL = process.env.UPSTASH_REDIS_REST_URL;
 export const UPSTASH_REDIS_REST_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN;

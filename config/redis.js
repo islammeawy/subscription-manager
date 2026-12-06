@@ -15,7 +15,7 @@ if (UPSTASH_REDIS_REST_URL && UPSTASH_REDIS_REST_TOKEN) {
     url: UPSTASH_REDIS_REST_URL,
     token: UPSTASH_REDIS_REST_TOKEN,
   });
-} else if (NODE_ENV !== "production") {
+} else if (NODE_ENV !== "production" && NODE_ENV !== "test") {
   localRedisClient = createClient({
     url: REDIS_URL || "redis://localhost:6379",
   });
