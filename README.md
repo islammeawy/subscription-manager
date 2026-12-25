@@ -1,321 +1,440 @@
 # SubDub — Subscription Tracker API
 
-> **A production-grade, event-driven RESTful backend** built with Node.js (ESM), Express, MongoDB, Redis, Arcjet, and Upstash QStash Workflows — engineered with defense-in-depth security, durable serverless scheduling, dual-mode caching, and cloud-native observability.
+SubDub is a Node.js REST API for tracking recurring subscriptions, renewal dates, account ownership, and renewal reminders. It provides JWT-based account access, owner/admin authorization, MongoDB persistence, Redis cache-aside reads, and an Upstash Workflow integration that schedules reminder emails.
 
-[![Node.js](https://img.shields.io/badge/Node.js-22%20LTS%20(ESM)-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
-[![Express](https://img.shields.io/badge/Express-4.x-000000?logo=express&logoColor=white)](https://expressjs.com/)
-[![MongoDB](https://img.shields.io/badge/MongoDB-Mongoose%209-47A248?logo=mongodb&logoColor=white)](https://mongoosejs.com/)
-[![Redis](https://img.shields.io/badge/Redis-Upstash%20%2B%20TCP-DC382D?logo=redis&logoColor=white)](https://redis.io/)
-[![Upstash Workflow](https://img.shields.io/badge/Upstash-Durable%20Workflows-00E9A3?logo=upstash&logoColor=black)](https://upstash.com/)
-[![Arcjet](https://img.shields.io/badge/Arcjet-WAF%20%26%20Rate%20Limit-5C4EE5)](https://arcjet.com/)
-[![Vitest](https://img.shields.io/badge/Tested%20with-Vitest%20%26%20Supertest-6E9F18?logo=vitest&logoColor=white)](https://vitest.dev/)
-[![Docker](https://img.shields.io/badge/Docker-Alpine%20Non--Root-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+The repository is intended as a backend engineering portfolio project. It demonstrates schema validation and lifecycle logic, middleware composition, role-based access control, cache behavior, external-service integration, container configuration, and HTTP integration testing.
 
----
+## Key Features
 
-## Why This Project Stands Out (Engineering Highlights)
+### Implemented
 
-This repository is designed as a **production-ready backend microservice** rather than a CRUD demo. Every layer addresses real-world distributed systems, security, and operational concerns:
+- User registration and login with bcrypt password hashing and JWT issuance.
+- Email-or-username login, Bearer/raw `Authorization`, `x-auth-token`, and `token` cookie authentication.
+- Owner-or-admin access checks for user profiles and subscription records.
+- Admin-only user listing and role management, including sole-administrator demotion protection.
+- Subscription create, read, update, cancellation, and status/lifecycle views.
+- Upcoming, active, expired, and canceled subscription queries with pagination and bounded limits.
+- Mongoose validation for subscription fields, renewal dates, categories, currencies, payment methods, and ObjectId ownership.
+- Automatic renewal-date calculation for monthly or yearly subscriptions.
+- Redis cache-aside reads with a 300-second TTL and cache invalidation after mutations.
+- Upstash Redis REST support in production and local TCP Redis support in development.
+- Upstash Workflow reminder scheduling at 7, 5, 2, and 1 days before renewal.
+- Resend email delivery for reminder templates.
+- Arcjet shield, bot detection, and token-bucket rate limiting.
+- Health and database-readiness endpoints, Docker support, and Swagger UI.
 
-| Engineering Pillar | Implementation in Codebase |
-| :--- | :--- |
-| **Edge Security & Abuse Prevention** | **Arcjet** middleware (`config/arcjet.js`) enforces live WAF Shield protection, automated bot detection (`CATEGORY:SEARCH_ENGINE` allowlist), and IP-based **token bucket rate limiting** (`5` tokens / `10s`, capacity `10`) with dev localhost bypass. |
-| **Durable Serverless Workflows** | **Upstash Workflow + QStash** (`controllers/workflow.controllers.js`) executes non-blocking, multi-stage sleep-until jobs that dispatch renewal email reminders **7, 5, 2, and 1 days** before expiration and auto-transition overdue subscriptions to `expired`. |
-| **Dual-Mode Cache-Aside Layer** | Unified `cache` abstraction (`config/redis.js`) seamlessly switches between **Upstash Redis REST** (serverless/production) and **local TCP Redis** (Docker/dev), with 300s TTLs, mutation invalidation, and **graceful degradation** to MongoDB if Redis is offline. |
-| **Zero-Trust Auth & RBAC** | Stateless **JWT** (`Authorization: Bearer`, `x-auth-token`, or HTTP-only `token` cookie), `bcryptjs` salted hashing, registration role isolation, strict owner-or-admin checks, sole-admin demotion protection, and structured `[AUTH AUDIT]` / `[SECURITY AUDIT]` / `[ADMIN AUDIT]` logs. |
-| **Cryptographic Webhook Verification** | Defense-in-depth on `/api/v1/workflow/subscription/reminders`: validates Upstash QStash cryptographic signatures (`Upstash-Signature` + current/next signing keys) and/or a configurable `x-workflow-secret` header, failing closed in production. |
-| **Cloud-Native Operations** | Non-root `node:22-alpine` Docker image, Kubernetes-style `/health` (liveness) & `/ready` (DB readiness returning `200`/`503`) probes, fail-fast production env validation, pooled Mongoose connections, and `SIGTERM`/`SIGINT` graceful shutdown with a 10s forced-exit guard. |
-| **Contract-First API & Automated Tests** | Interactive **OpenAPI 3.0 / Swagger UI** at `/api-docs` plus isolated unit & integration tests using **Vitest**, **Supertest**, and **`mongodb-memory-server`** (zero external DB required to run the suite). |
+### Partial or Integration-dependent
 
----
+- Durable workflows depend on valid Upstash/QStash credentials and a reachable public webhook URL.
+- Email reminders depend on a valid Resend API key and sender configuration.
+- Workflow trigger failures are logged and do not roll back successful subscription creation.
+- The workflow secret/signature middleware is implemented, but the signature is ultimately verified by the Upstash `serve` handler rather than by this middleware itself.
+- Redis is an optional cache: cache failures fall back to MongoDB.
+- Arcjet enforcement depends on a valid external Arcjet key.
+- The Swagger document is incomplete relative to the complete route table.
 
-## System Architecture
-
-### Request & Security Pipeline
+## Architecture
 
 ```mermaid
 flowchart LR
-    Client["Client / API Consumer"] --> Probes{"/health or /ready?"}
-    Probes -- Yes --> ProbeRes["Liveness / MongoDB Readiness"]
-    Probes -- No --> Arcjet["Arcjet Middleware\n(Shield + Bot Detection + Token Bucket)"]
-    Arcjet -- Denied --> Err4xx["403 Forbidden / 429 Too Many Requests"]
-    Arcjet -- Allowed --> Router["Express v1 Router\n(/auth, /users, /subscriptions, /workflow)"]
-    Router --> Auth["JWT & RBAC Middleware\n(authorize / authorizeAdmin)"]
-    Auth --> Cache{"Redis Cache\n(Upstash REST / Local TCP)"}
-    Cache -- Hit --> ClientRes["200 OK JSON"]
-    Cache -- Miss / Unavailable --> Mongo[("MongoDB\n(Mongoose 9 Pool)")]
-    Mongo --> ClientRes
-    Router -- "POST /subscriptions" --> QStash["Upstash QStash / Workflow Trigger"]
+    Client["HTTP Client"]
+    App["Express App"]
+    Arcjet["Arcjet Middleware"]
+    Auth["JWT / RBAC Middleware"]
+    Controllers["Route Controllers"]
+    Redis["Redis Cache<br/>Upstash REST or TCP"]
+    MongoDB["MongoDB<br/>Mongoose"]
+    Workflow["Upstash Workflow<br/>QStash"]
+    Resend["Resend Email API"]
+
+    Client --> App
+    App --> Arcjet
+    Arcjet --> Auth
+    Auth --> Controllers
+    Controllers <-->|"300-second cache-aside reads"| Redis
+    Controllers <--> MongoDB
+    Controllers -->|"trigger after subscription creation"| Workflow
+    Workflow -->|"signed webhook"| App
+    Workflow -->|"send reminder"| Resend
 ```
 
-### Durable Renewal Reminder Workflow
+### Request Flow
+
+1. `server.js` validates `PORT`, opens the HTTP listener, and attempts a MongoDB connection.
+2. `app.js` mounts JSON/cookie parsers, Arcjet middleware, versioned routers, Swagger, and centralized error handling.
+3. Protected routes use `authorize`, then optional `authorizeAdmin` or controller-level owner checks.
+4. Subscription and user reads may return cached JSON; cache misses query Mongoose and populate the cache.
+5. Mutations invalidate known user, subscription, and aggregate cache keys.
+6. Subscription creation attempts to trigger an Upstash Workflow for the new subscription.
+7. The workflow handler loads the subscription and owner, sleeps until reminder dates, sends Resend email, or marks overdue active subscriptions as expired.
+
+### Core Modules
+
+| Module | Responsibility |
+|---|---|
+| `app.js` | Express composition, probes, middleware, route mounts, Swagger, and error middleware |
+| `server.js` | Port validation, startup, MongoDB connection, HTTP listen, and graceful shutdown |
+| `routes/` | Public/protected route definitions |
+| `controllers/` | HTTP orchestration, authorization decisions, persistence, caching, and workflow triggers |
+| `models/` | Mongoose schemas, field constraints, password hashing, renewal-date logic, and indexes |
+| `middleware/` | JWT/RBAC, Arcjet, workflow authentication, and centralized error mapping |
+| `config/` | Environment loading, Redis clients, Arcjet rules, and Upstash Workflow client |
+| `utils/` | Email validation, Resend delivery, and HTML reminder templates |
+| `tests/` | In-memory MongoDB unit and Supertest integration coverage |
+
+## Technology Stack
+
+| Area | Technology |
+|---|---|
+| Runtime | Node.js 22 ES modules |
+| HTTP | Express |
+| Persistence | MongoDB, Mongoose |
+| Authentication | JSON Web Tokens, bcryptjs |
+| Cache | `@upstash/redis` REST or `redis` TCP |
+| Workflows | `@upstash/workflow` and QStash |
+| Email | Resend |
+| Security | Arcjet Shield, bot detection, token-bucket rate limiting |
+| API Documentation | Swagger UI and OpenAPI 3 |
+| Testing | Vitest, Supertest, `mongodb-memory-server` |
+| Tooling | ESLint 10, Nodemon |
+| Containers | Docker and Docker Compose |
+
+Notable dependencies that are present but are not part of the active reminder or HTTP flow: `nodemailer` has a configured Gmail SMTP transporter, but reminder delivery currently uses Resend. `morgan` is installed but is not mounted in `app.js`.
+
+## Database Design
 
 ```mermaid
-sequenceDiagram
-    autonumber
-    actor User
-    participant API as Express API
-    participant DB as MongoDB
-    participant QStash as Upstash Workflow / QStash
-    participant Email as Resend Email API
+erDiagram
+    USER ||--o{ SUBSCRIPTION : owns
 
-    User->>API: POST /api/v1/subscriptions (JWT)
-    API->>DB: Persist subscription (auto-calculates renewalDate)
-    API->>QStash: workflowClient.trigger({ subscriptionId })
-    API-->>User: 201 Created { subscription, workflowRunId }
+    USER {
+        ObjectId _id PK
+        string username UK
+        string email UK
+        string password
+        string role
+        date createdAt
+        date updatedAt
+    }
 
-    loop For daysBefore in [7, 5, 2, 1]
-        QStash->>API: POST /api/v1/workflow/subscription/reminders (Signed)
-        API->>API: verifyWorkflowRequest (QStash signature / x-workflow-secret)
-        API->>DB: Fetch subscription & owner email
-        alt Subscription expired
-            API->>DB: Update status = "expired"
-        else Reminder date in future
-            API-->>QStash: context.sleepUntil(reminderDate)
-        else Reminder date is today
-            API->>Email: sendEmailReminder(to, label, subscription)
-        end
-    end
+    SUBSCRIPTION {
+        ObjectId _id PK
+        ObjectId user FK
+        string name
+        number price
+        string currency
+        number duration
+        string status
+        string frequency
+        string category
+        string paymentMethod
+        date startDate
+        date renewalDate
+        date createdAt
+        date updatedAt
+    }
 ```
 
----
+- `User.username` and `User.email` have unique indexes.
+- `Subscription.user` is a required `ObjectId` reference to `User` and has an explicit index.
+- Mongoose timestamps maintain `createdAt` and `updatedAt`.
+- `price` is bounded to `0–100`, `duration` starts at 1 month, and `name` is 2–100 characters.
+- Supported status values are `active`, `inactive`, `expired`, and `canceled`.
+- Supported frequencies are `monthly` and `yearly`.
+- The model does not currently define compound indexes for status/renewal-date filtering.
 
-## Tech Stack
+## API Overview
 
-- **Runtime & Framework**: Node.js 22 (ES Modules), Express 4
-- **Database & ODM**: MongoDB, Mongoose 9 (schema validation, pre-save lifecycle hooks, connection pooling)
-- **Caching**: `@upstash/redis` (REST) & `redis` (TCP) behind a fault-tolerant cache-aside wrapper
-- **Async Workflows & Messaging**: `@upstash/workflow`, QStash signed webhooks, **Resend** transactional HTML emails, `dayjs`
-- **Security**: `@arcjet/node` (Shield WAF, Bot Detection, Token Bucket Rate Limiter), `jsonwebtoken`, `bcryptjs`, `cookie-parser`
-- **API Documentation**: OpenAPI 3.0 (`docs/openapi.json`) served via `swagger-ui-express` at `/api-docs`
-- **Testing & Tooling**: Vitest 5, Supertest 7, `mongodb-memory-server` 11, ESLint 10, Nodemon
-- **Containerization**: Multi-stage-ready `Dockerfile` (`node:22-alpine`, non-root `node` user, `--use-system-ca`) & `docker-compose.yaml` (`redis:7-alpine` healthchecked dependency)
+The application serves Swagger UI at [`/api-docs`](/api-docs). Both singular and plural user/subscription prefixes are mounted:
 
----
+- `/api/v1/auth`
+- `/api/v1/user` and `/api/v1/users`
+- `/api/v1/subscription` and `/api/v1/subscriptions`
+- `/api/v1/workflow`
 
-## Security & Authorization Architecture
+Protected routes accept `Authorization: Bearer <JWT>`, `x-auth-token: <JWT>`, or an HTTP cookie named `token`.
 
-### 1. Edge Protection (`middleware/arcjet.middleware.js`)
-- **Arcjet Shield (`LIVE`)**: Protects routes against common injection and web exploits.
-- **Bot Protection (`LIVE`)**: Blocks automated scrapers/bots while explicitly allowing verified search engines (`CATEGORY:SEARCH_ENGINE`).
-- **Token Bucket Rate Limiting (`LIVE`)**: Refills 5 tokens every 10 seconds up to a capacity of 10 tokens per client, returning `429 Too Many Requests` when exhausted.
-- **Local Development Ergonomics**: Automatically bypasses Arcjet checks for loopback traffic (`127.0.0.1`, `::1`, `localhost`) when `NODE_ENV !== "production"`.
+| Domain | Method | Endpoint | Access |
+|---|---|---|---|
+| Operational | `GET` | `/health` | Public |
+| Operational | `GET` | `/ready` | Public |
+| Auth | `POST` | `/api/v1/auth/register` | Public |
+| Auth | `POST` | `/api/v1/auth/login` | Public |
+| Auth | `POST` | `/api/v1/auth/logout` | Public |
+| Users | `GET` | `/api/v1/users` | Admin |
+| Users | `GET` | `/api/v1/users/:id` | Owner or admin |
+| Users | `GET` | `/api/v1/users/:id/subscriptions` | Owner or admin |
+| Users | `PATCH` | `/api/v1/users/:id/role` | Admin |
+| Subscriptions | `GET` | `/api/v1/subscriptions` | Authenticated |
+| Subscriptions | `POST` | `/api/v1/subscriptions` | Authenticated |
+| Subscriptions | `GET` | `/api/v1/subscriptions/:id` | Owner or admin |
+| Subscriptions | `PUT` | `/api/v1/subscriptions/:id` | Owner or admin |
+| Subscriptions | `PATCH` | `/api/v1/subscriptions/:id/cancel` | Owner or admin |
+| Subscriptions | `GET` | `/api/v1/subscriptions/user/:id` | Owner or admin |
+| Subscriptions | `GET` | `/api/v1/subscriptions/upcoming-renewals?days=30&page=1&limit=20` | Authenticated |
+| Subscriptions | `GET` | `/api/v1/subscriptions/active?page=1&limit=20` | Authenticated |
+| Subscriptions | `GET` | `/api/v1/subscriptions/expired?page=1&limit=20` | Authenticated |
+| Subscriptions | `GET` | `/api/v1/subscriptions/canceled?page=1&limit=20` | Authenticated |
+| Subscriptions | `GET` | `/api/v1/subscriptions/admin/all` | Admin |
+| Workflow | `POST` | `/api/v1/workflow/subscription/reminders` | QStash signature or workflow secret |
 
-### 2. Authentication & Session Management (`middleware/auth.middleware.js`)
-- **Flexible Token Extraction**: Accepts JWTs via `Authorization: Bearer <token>`, `x-auth-token` header, or HTTP-only `token` cookie.
-- **Registration Role Isolation**: `POST /api/v1/auth/register` normalizes email/username, validates email format, rejects duplicate accounts with `409 Conflict`, and strictly enforces default `role: 'user'` (mass-assignment of `admin` is impossible).
-- **Password Hygiene**: Passwords are salted and hashed with `bcryptjs` (`10` salt rounds) in a Mongoose pre-save hook, marked `select: false` at the schema level, and stripped in `User.prototype.toJSON()`.
-- **Audit Telemetry**: Missing tokens, expired/invalid JWTs, non-existent user tokens, and unauthorized privilege attempts emit structured `[AUTH AUDIT]`, `[ADMIN AUDIT]`, and `[SECURITY AUDIT]` log entries with HTTP method, URL, and client IP—without leaking credentials.
-
-### 3. Authorization & Least Privilege
-- **Owner-or-Admin Enforcement**: User profile lookups (`GET /api/v1/users/:id`), user subscription lookups, and single subscription reads/updates/cancellations enforce strict `owner || admin` checks (`403 Forbidden` otherwise).
-- **Anti-Lockout Safeguard**: `PATCH /api/v1/users/:id/role` verifies at least one administrator remains before allowing an admin to demote themselves.
-- **Immutable Ownership**: `PUT /api/v1/subscriptions/:id` strips `req.body.user` prior to updating to prevent ownership hijacking.
-
-### 4. Workflow Webhook Protection (`middleware/workflow.middleware.js`)
-- `POST /api/v1/workflow/subscription/reminders` validates either:
-  1. `x-workflow-secret` (or Bearer secret) matching `WORKFLOW_SECRET`, or
-  2. `Upstash-Signature` header verified cryptographically by `@upstash/workflow`'s `serve()` handler when `QSTASH_CURRENT_SIGNING_KEY` and `QSTASH_NEXT_SIGNING_KEY` are configured.
-- Fails closed with `401 Unauthorized` in production if neither mechanism is configured.
-
----
-
-## Domain Modeling & Reliability Engineering
-
-- **Smart Subscription Lifecycle (`models/subscription.model.js`)**:
-  - Supports 10 currencies (`USD`, `EUR`, `GBP`, `JPY`, `AUD`, `CAD`, `CHF`, `CNY`, `SEK`, `NZD`), 14 categories, 5 payment methods, and `monthly` / `yearly` billing frequencies.
-  - Pre-save hook automatically calculates `renewalDate` from `startDate + frequency` if omitted and transitions overdue `active` records to `expired`.
-  - Normalizes `startDate` comparisons to local midnight to avoid time-of-day / timezone edge-case validation failures.
-- **Paginated & Bounded Queries**: Filtered views (`/upcoming-renewals`, `/active`, `/expired`, `/canceled`) enforce bounded pagination (`limit` capped at `100`, `days` window capped at `365`) and execute `find()` + `countDocuments()` concurrently via `Promise.all`.
-- **Fail-Fast Configuration (`config/env.js`)**: In `production`, server startup immediately throws if critical secrets (`DATABASE_URL`, `JWT_SECRET`, `ARCJET_KEY`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `RESEND_API_KEY`) are missing.
-- **Graceful Shutdown (`server.js`)**: Traps `SIGTERM` and `SIGINT`, stops accepting new HTTP connections, cleanly disconnects Mongoose, and forces exit after a 10-second timeout if connections hang.
-
----
-
-## Admin Creation & Role Management
-
-Because public registration cannot grant administrative privileges, admins are provisioned through controlled operational channels:
-
-### Option 1: CLI Provisioning Script (Recommended)
-
-```bash
-# Create a new administrator account
-npm run create-admin -- --email admin@example.com --username admin --password SecurePassword123
-
-# Or promote an existing registered user to administrator
-npm run create-admin -- --promote --email user@example.com
-# or by username:
-npm run create-admin -- --promote --username existinguser
-```
-
-### Option 2: Admin-Only Role Management Endpoint
+### Example: Register
 
 ```http
-PATCH /api/v1/users/:id/role
-Authorization: Bearer <ADMIN_JWT>
+POST /api/v1/auth/register
 Content-Type: application/json
 
 {
-  "role": "admin"
+  "username": "alice",
+  "email": "alice@example.com",
+  "password": "Password123!"
 }
 ```
 
----
-
-## API Reference
-
-> Interactive **OpenAPI 3.0 (Swagger UI)** documentation is available at **`GET /api-docs`** when the server is running.
-> Note: Both singular (`/api/v1/user`, `/api/v1/subscription`) and plural (`/api/v1/users`, `/api/v1/subscriptions`) route prefixes are mounted for client compatibility.
-
-### Operations & Documentation
-| Method | Endpoint | Access | Description |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/health` | Public | Liveness probe (independent of DB state) |
-| `GET` | `/ready` | Public | Readiness probe (`200` when MongoDB is connected, `503` otherwise) |
-| `GET` | `/api-docs` | Public | Interactive Swagger UI backed by `docs/openapi.json` |
-
-### Authentication (`/api/v1/auth`)
-| Method | Endpoint | Access | Description |
-| :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/auth/register` | Public | Register a new account (enforces `role: "user"`) |
-| `POST` | `/api/v1/auth/login` | Public | Authenticate via email or username + password, returns JWT |
-| `POST` | `/api/v1/auth/logout` | Public | Clear session `token` cookie |
-
-### Users (`/api/v1/users`)
-| Method | Endpoint | Access | Description |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/api/v1/users` | Admin | List all registered users (cached) |
-| `GET` | `/api/v1/users/:id` | Owner / Admin | Get user profile (`403` for non-owners) |
-| `GET` | `/api/v1/users/:id/subscriptions` | Owner / Admin | Get subscriptions for a specific user |
-| `PATCH` | `/api/v1/users/:id/role` | Admin | Promote or demote a user (`user` / `admin`) |
-
-### Subscriptions (`/api/v1/subscriptions`)
-| Method | Endpoint | Access | Description |
-| :--- | :--- | :--- | :--- |
-| `GET` | `/api/v1/subscriptions` | Authenticated | List current user's subscriptions (or all with `?all=true` for admins) |
-| `GET` | `/api/v1/subscriptions/:id` | Owner / Admin | Get subscription details by ID (cached) |
-| `GET` | `/api/v1/subscriptions/user/:id` | Owner / Admin | Get all subscriptions belonging to a user |
-| `POST` | `/api/v1/subscriptions` | Authenticated | Create a subscription, invalidate cache, and trigger QStash reminder workflow |
-| `PUT` | `/api/v1/subscriptions/:id` | Owner / Admin | Update subscription details and invalidate cache |
-| `PATCH` | `/api/v1/subscriptions/:id/cancel` | Owner / Admin | Cancel an active subscription (`409` if already canceled) |
-| `GET` | `/api/v1/subscriptions/upcoming-renewals` | Authenticated | Paginated renewals within `?days=30&page=1&limit=20` |
-| `GET` | `/api/v1/subscriptions/active` | Authenticated | Paginated active subscriptions |
-| `GET` | `/api/v1/subscriptions/expired` | Authenticated | Paginated expired subscriptions |
-| `GET` | `/api/v1/subscriptions/canceled` | Authenticated | Paginated canceled subscriptions |
-| `GET` | `/api/v1/subscriptions/admin/all` | Admin | List all subscriptions across all users with owner info |
-
-### Workflow Webhook (`/api/v1/workflow`)
-| Method | Endpoint | Access | Description |
-| :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/workflow/subscription/reminders` | QStash / Secret | Process durable sleep-until renewal reminder workflows |
-
----
-
-## Environment Variables
-
-Create `.env.development.local` or `.env.production.local` (see `.env.example` for a production template):
-
-```env
-# Server
-PORT=5500
-SERVER_URL="http://localhost:5500"
-NODE_ENV=development
-
-# Database
-DATABASE_URL="mongodb+srv://<user>:<password>@cluster.mongodb.net/dbname"
-
-# Security & JWT
-JWT_SECRET="your-256-bit-secret"
-JWT_EXPIRES_IN="1d"
-ARCJET_KEY="your-arcjet-key"
-ARCJET_ENV="development"
-
-# Caching (Upstash REST for production, or local Redis URL for development)
-UPSTASH_REDIS_REST_URL=""
-UPSTASH_REDIS_REST_TOKEN=""
-REDIS_URL="redis://localhost:6379"
-
-# Upstash & QStash Workflow
-QSTASH_URL="http://127.0.0.1:8080"
-QSTASH_TOKEN="your-qstash-token"
-QSTASH_CURRENT_SIGNING_KEY="your-current-signing-key"
-QSTASH_NEXT_SIGNING_KEY="your-next-signing-key"
-WORKFLOW_SECRET="your-workflow-shared-secret"
-
-# Transactional Email (Resend)
-RESEND_API_KEY="re_xxxxxxxxx"
-RESEND_FROM="SubDub <onboarding@resend.dev>"
+```json
+{
+  "success": true,
+  "message": "User registered successfully",
+  "data": {
+    "user": {
+      "_id": "<mongodb-object-id>",
+      "username": "alice",
+      "email": "alice@example.com",
+      "role": "user"
+    },
+    "token": "<jwt>"
+  }
+}
 ```
 
----
+Registration ignores a `role` field sent in the body and relies on the Mongoose default of `user`.
+
+### Example: Create Subscription
+
+```http
+POST /api/v1/subscriptions
+Authorization: Bearer <jwt>
+Content-Type: application/json
+
+{
+  "name": "Netflix",
+  "price": 15.99,
+  "currency": "USD",
+  "duration": 1,
+  "frequency": "monthly",
+  "category": "entertainment",
+  "paymentMethod": "credit_card",
+  "startDate": "2026-12-26T00:00:00.000Z"
+}
+```
+
+The response includes the created subscription and workflow-run identifiers when available. If the workflow trigger fails, the controller logs the error, returns `201`, and uses the subscription ID as a fallback identifier.
 
 ## Getting Started
 
-### Local Development
+### Prerequisites
+
+- Node.js 22
+- npm
+- MongoDB
+- Redis for local cache testing
+- Optional: Upstash Workflow/QStash, Resend, and Arcjet accounts
+
+### Local Setup
 
 ```bash
-# 1. Install dependencies
 npm install
-
-# 2. Start development server with live reload
+cp .env.example .env.development.local
 npm run dev
-
-# 3. Start production server
-npm start
 ```
 
-### Docker Compose (API + Redis 7)
+The default development port is `10000`. Docker Compose publishes the app on port `5500`.
+
+Environment files are selected as `.env.<NODE_ENV>.local`, where the default environment name is `development`.
+
+```env
+NODE_ENV=development
+PORT=10000
+SERVER_URL=http://localhost:10000
+
+DATABASE_URL=mongodb://localhost:27017/subscription-tracker
+JWT_SECRET=<local-development-secret>
+JWT_EXPIRES_IN=1d
+
+REDIS_URL=redis://localhost:6379
+UPSTASH_REDIS_REST_URL=
+UPSTASH_REDIS_REST_TOKEN=
+
+ARCJET_KEY=
+RESEND_API_KEY=
+RESEND_FROM=onboarding@resend.dev
+
+QSTASH_URL=
+QSTASH_TOKEN=
+QSTASH_CURRENT_SIGNING_KEY=
+QSTASH_NEXT_SIGNING_KEY=
+WORKFLOW_SECRET=
+```
+
+Do not commit real secrets. `.env.example` documents the environment variables used by the repository.
+
+In production, startup requires `DATABASE_URL`, `JWT_SECRET`, `ARCJET_KEY`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, and `RESEND_API_KEY`. Workflow credentials are not part of that fail-fast list, although they are required for reminder automation to operate.
+
+### Commands
 
 ```bash
-# Build and launch the containerized API alongside a healthchecked Redis 7 instance
+npm run dev       # Development server with Nodemon
+npm start         # Production-mode server entry point
+npm test          # Vitest unit and integration suite
+npm run test:watch
+npx eslint .
+npm run create-admin -- --email admin@example.com --username admin --password <password>
+npm run create-admin -- --promote --email user@example.com
+```
+
+The admin script creates or promotes an account directly in MongoDB. Creating a new admin requires email, username, and a password of at least six characters.
+
+### Docker
+
+The Compose file starts Redis 7 and the API container:
+
+```bash
 docker compose up --build
 ```
 
-The container runs as a non-root `node` user on `node:22-alpine` with system CA certificates enabled (`--use-system-ca`).
+Redis is healthchecked before the app container starts. The repository Dockerfile:
 
----
+- uses `node:22-alpine`
+- installs production dependencies
+- copies application source and documentation
+- runs as the `node` user
+- enables Node system CAs
+- exposes port `10000`
 
-## Testing & Code Quality
+The Compose app publishes port `5500` and sets `NODE_ENV=development`. It also explicitly sets `DATABASE_URL` to an empty value and depends on `.env.development.local`, so Compose alone does not provide a complete MongoDB-backed deployment. Supply a reachable MongoDB URL through the environment file or another deployment configuration.
 
-The project includes **unit tests** (services and validation helpers) and **integration tests** (auth, users, subscriptions) powered by **Vitest**, **Supertest**, and **`mongodb-memory-server`** so the full suite runs deterministically without external database dependencies.
+## Engineering Decisions
+
+### Cache-Aside with Graceful Degradation
+
+Controllers check Redis before querying MongoDB. Redis values are JSON-serialized and expire after 300 seconds. Cache read/set/delete failures are caught and converted into misses or no-op outcomes, keeping MongoDB as the source of truth.
+
+Trade-off: manually maintained cache keys are simple and predictable at this scale, but future write paths require explicit invalidation discipline. The implementation has no cache stampede protection or metrics.
+
+### Stateless JWTs and Reloaded Users
+
+JWT verification is followed by a database lookup of the user, so deleted or invalidated accounts cannot continue through the middleware simply by presenting a previously signed token. Logout clears a cookie but does not revoke a token held by a client.
+
+### Owner/Admin Authorization
+
+The middleware establishes authentication and admin role. Individual subscription and profile controllers enforce owner-or-admin access. The role update endpoint also counts remaining administrators before allowing self-demotion.
+
+### Mongoose Lifecycle Logic
+
+The subscription schema calculates a renewal date when omitted and can mark active overdue records as expired on `save`. This keeps common lifecycle behavior close to the data model.
+
+Trade-off: `findByIdAndUpdate()` bypasses Mongoose `pre("save")` hooks, so changing `startDate` or `frequency` through the update endpoint does not automatically recalculate an existing renewal date.
+
+### Workflow Trigger with Fallback Response
+
+Subscription creation persists first and then attempts to trigger the workflow. Trigger errors are deliberately not allowed to turn a successful database write into a failed API operation.
+
+Trade-off: this improves availability, but it does not provide delivery guarantees or an outbox-style transactional workflow record.
+
+### Controller-Level Orchestration
+
+The route/controller/model structure keeps the project understandable without adding repositories or a service layer. Controllers currently combine transport handling, authorization checks, MongoDB queries, cache logic, and external integration.
+
+Trade-off: this is appropriate for the current scope, but adding more domains would benefit from extracting service/repository boundaries.
+
+## Security and Reliability
+
+Implemented controls include:
+
+- bcrypt password hashing with 10 salt rounds.
+- Hidden password fields and password removal from JSON responses.
+- JWT verification and database lookup of the authenticated user.
+- Public registration does not accept an administrative role.
+- Owner-or-admin checks for sensitive profile and subscription operations.
+- Sole-admin demotion protection.
+- Mongoose enum, required-field, length, numeric-bound, date, and ObjectId validation.
+- Arcjet live Shield, bot detection, and token-bucket middleware.
+- Localhost Arcjet bypass only outside production.
+- Workflow shared-secret validation and QStash-signature-header gating.
+- Cache exceptions are isolated from database reads.
+- MongoDB connection timeouts and a bounded connection pool.
+- Liveness/readiness probes.
+- Graceful shutdown for `SIGTERM` and `SIGINT`.
+
+Current reliability limitations include no refresh-token or revocation store, no password strength policy or account lockout, no centralized structured logging, no retries around external workflow/email failures, no transaction/outbox pattern, and no application metrics or tracing.
+
+## Testing and Quality
+
+The test configuration runs six test files serially with `mongodb-memory-server` 7.0.14 and clears `User` and `Subscription` collections before each test.
+
+The suite currently verifies:
+
+- Registration, duplicate email, invalid email, login, wrong password, and JWT authorization.
+- Subscription creation, list, read, update, cancellation, validation, and cross-user denial.
+- User self-profile access and cross-user profile denial.
+- Password hashing and the default user role.
+- Automatic renewal-date creation and future-renewal status.
+- Email syntax validation.
+
+The suite does not currently cover Redis fallback, cache invalidation, Arcjet decisions, workflow scheduling/signatures, Resend delivery, pagination boundaries, graceful shutdown, or role-management success paths. No coverage report or coverage threshold is configured.
+
+Validation commands:
 
 ```bash
-# Run the full unit & integration test suite
 npm test
-
-# Run tests in interactive watch mode
-npm run test:watch
-
-# Run ESLint across the codebase
 npx eslint .
+docker compose config
 ```
 
----
+At this README revision, the local test suite passed with 6 test files and 23 tests. ESLint completed without diagnostics. `docker compose config` successfully rendered the Compose configuration.
+
+## Limitations and Future Work
+
+- The project is a CRUD and reminder backend, not a complete billing or payment system.
+- It does not create recurring billing transactions or integrate with a payment provider.
+- `findByIdAndUpdate()` bypasses renewal-date recalculation from `pre("save")`.
+- The workflow trigger is best-effort and is not transactional.
+- External workflows and emails are not covered by automated integration tests.
+- OpenAPI 3 coverage does not describe every implemented route or response shape.
+- No CI/CD workflow, deployment manifest, metrics endpoint, structured logger, or coverage gate is present.
+- No license file has been established in the repository.
+
+Meaningful next steps would be extracting subscription/user services, adding compound MongoDB indexes, making workflow delivery transactional or retryable, escaping email template values, documenting and testing every route, and adding CI for tests, lint, Docker builds, and migration/configuration checks.
 
 ## Project Structure
 
 ```text
 subscription-tracker/
-├── app.js                     # Express app, probes (/health, /ready), middleware & route mounting
-├── server.js                  # Server bootstrap & graceful SIGTERM/SIGINT shutdown
-├── Dockerfile                 # Non-root node:22-alpine production container
-├── docker-compose.yaml        # Local orchestration (Redis 7 + API service)
-├── vitest.config.js           # Vitest sequential runner config with in-memory MongoDB setup
+├── app.js
+├── server.js
+├── Dockerfile
+├── docker-compose.yaml
+├── package.json
+├── vitest.config.js
+├── eslint.config.js
+├── .env.example
 ├── config/
-│   ├── arcjet.js              # Arcjet Shield, Bot Detection & Token Bucket rules
-│   ├── env.js                 # Environment loader & fail-fast production validator
-│   ├── redis.js               # Dual-driver cache abstraction (Upstash REST & TCP Redis)
-│   └── upstash.js             # Upstash Workflow client
-├── controllers/               # Route handlers (auth, users, subscriptions, durable workflow)
-├── database/                  # MongoDB connection manager with pooling & timeouts
-├── docs/openapi.json          # OpenAPI 3.0 specification
-├── middleware/                # Arcjet, JWT/RBAC auth, workflow webhook auth, error mapper
-├── models/                    # Mongoose schemas & lifecycle hooks (User, Subscription)
-├── routes/                    # Modular v1 routers & Swagger UI router
-├── scripts/create-admin.js    # CLI tool for secure admin creation & user promotion
+│   ├── arcjet.js
+│   ├── env.js
+│   ├── nodemailer.js
+│   ├── redis.js
+│   └── upstash.js
+├── controllers/
+├── database/
+├── docs/
+│   └── openapi.json
+├── middleware/
+├── models/
+├── routes/
+├── scripts/
 ├── tests/
-│   ├── setup.js               # mongodb-memory-server lifecycle hooks
-│   ├── unit/                  # Unit tests (auth service, subscription service, validation)
-│   └── integration/           # End-to-end API tests (auth, users, subscriptions)
-└── utils/                     # Email templates, Resend sender, validation helpers
+│   ├── setup.js
+│   ├── integration/
+│   └── unit/
+└── utils/
 ```
